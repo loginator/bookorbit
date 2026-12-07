@@ -14,10 +14,10 @@ function response(body: unknown, ok = true): Pick<Response, 'json' | 'ok'> {
   }
 }
 
-async function freshActions() {
+async function freshActions(canManage = true) {
   vi.resetModules()
   const { useBookRequestActions } = await import('../composables/useBookRequests')
-  return useBookRequestActions(() => true)
+  return useBookRequestActions(() => canManage)
 }
 
 async function freshRequests(scope: 'mine' | 'all') {
@@ -401,5 +401,31 @@ describe('useBookRequestActions batches', () => {
 
     expect(await actions.leaveMany([1, 2])).toBeNull()
     expect(actions.lastReason.value).toBe('Nope')
+  })
+})
+
+describe('useBookRequestActions audiobook combining', () => {
+  beforeEach(() => vi.clearAllMocks())
+
+  it.each([true, false])('sends the ordered parts to the matching fulfilment route (moderator=%s)', async (canManage) => {
+    const item = { id: 7, status: 'importing', mediaKind: 'audiobook' }
+    apiMock.mockResolvedValue(response(item))
+    const actions = await freshActions(canManage)
+    const result = await actions.combineReleaseUnits(7, 11, { unitIndices: [5, 0, 3] })
+    expect(apiMock).toHaveBeenCalledWith(`/api/v1/${canManage ? 'admin/book-requests' : 'book-request-fulfilment'}/7/downloads/11/combine-units`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ unitIndices: [5, 0, 3] }),
+    })
+    expect(result.item).toEqual(item)
+    expect(actions.isPending(7)).toBe(false)
+  })
+
+  it('surfaces a rejected selection and clears the pending state', async () => {
+    apiMock.mockResolvedValue(response({ message: 'A selected part has changed' }, false))
+    const actions = await freshActions()
+    const result = await actions.combineReleaseUnits(7, 11, { unitIndices: [0, 1] })
+    expect(result).toMatchObject({ item: null, reason: 'A selected part has changed' })
+    expect(actions.isPending(7)).toBe(false)
   })
 })

@@ -364,6 +364,11 @@ export interface SelectReleaseUnitPayload {
   unitIndex: number;
 }
 
+export interface CombineReleaseUnitsPayload {
+  /** Selected parts in playback order. */
+  unitIndices: number[];
+}
+
 /**
  * What the download client says about a torrent it is still seeding. Read live when an approver
  * opens a request rather than polled: a seed outlives the import by weeks, and a background poll

@@ -12459,12 +12459,19 @@
       "rejectConfirm": "Reject"
     },
     "chooser": {
-      "title": "Choose which book to import",
+      "title": "Choose what to import",
       "hint": "This release turned out to contain {count} separate books. The download is finished; pick the one that was requested and the rest are left behind.",
       "untitled": "Untitled",
       "files": "{count, plural, one {# file} other {# files}}",
       "import": "Import this book",
-      "cardSentence": "{count, plural, one {The download holds # book. Choose it below, or discard the download and pick another release.} other {The download holds # separate books. Choose the one that was requested below, or discard the download and pick another release.}}",
+      "single": "Import one book",
+      "combine": "Combine into one audiobook",
+      "combineHint": "Import the requested book, or select folders to combine as parts of the same audiobook. Only selected parts are included.",
+      "preview": "One audiobook: {count} parts, {tracks} tracks",
+      "orderHint": "Parts play in the order below. Use the arrows to correct the order, and expand a part to inspect its tracks.",
+      "moveUp": "Move {title} up",
+      "moveDown": "Move {title} down",
+      "cardSentence": "{count, plural, one {The download holds # item. Choose what to import below, or discard the download and pick another release.} other {The download holds # items. Choose what to import below, or discard the download and pick another release.}}",
       "mediaKind": {
         "ebook": "E-book",
         "audiobook": "Audiobook",

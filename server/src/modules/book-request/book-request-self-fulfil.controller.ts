@@ -23,6 +23,7 @@ import { GRAB_BODY_LIMIT_BYTES, GrabBookRequestDto } from './dto/grab-book-reque
 import { InspectBookRequestReleaseDto } from './dto/inspect-book-request-release.dto';
 import { ReleaseCoverQueryDto } from './dto/release-cover-query.dto';
 import { SelectReleaseUnitDto } from './dto/select-release-unit.dto';
+import { CombineReleaseUnitsDto } from './dto/combine-release-units.dto';
 import { SearchBookRequestReleasesDto } from './dto/search-book-request-releases.dto';
 
 /**
@@ -223,5 +224,24 @@ export class BookRequestSelfFulfilController {
   ) {
     await this.service.assertCanFulfil(id, user);
     return this.imports.importChosenUnit(id, downloadId, dto.unitIndex);
+  }
+
+  @Post(':id/downloads/:downloadId/combine-units')
+  @HttpCode(HttpStatus.OK)
+  @Auditable({
+    action: AuditAction.BookRequestImport,
+    resource: AuditResource.BookRequest,
+    getResourceId: (req) => Number(req.params.id),
+    description: 'Combined audiobook parts from their own downloaded release',
+  })
+  async combineReleaseUnits(
+    @Param('id', ParseIntPipe) id: number,
+    @Param('downloadId', ParseIntPipe) downloadId: number,
+    @Body() dto: CombineReleaseUnitsDto,
+    @CurrentUser() user: RequestUser,
+  ) {
+    await this.service.assertCanFulfil(id, user);
+    await this.imports.importCombinedUnits(id, downloadId, dto.unitIndices);
+    return this.service.getOne(id, user);
   }
 }
