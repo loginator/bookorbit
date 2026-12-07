@@ -42,6 +42,7 @@ import { FulfillBookRequestDto } from './dto/fulfill-book-request.dto';
 import { ListAllBookRequestsDto } from './dto/list-book-requests.dto';
 import { ListRequesterOptionsDto } from './dto/list-requester-options.dto';
 import { SelectReleaseUnitDto } from './dto/select-release-unit.dto';
+import { CombineReleaseUnitsDto } from './dto/combine-release-units.dto';
 import { RemoveDownloadDto } from './dto/remove-download.dto';
 import { SearchBookRequestReleasesDto } from './dto/search-book-request-releases.dto';
 
@@ -374,6 +375,25 @@ export class BookRequestAdminController {
   })
   selectReleaseUnit(@Param('id', ParseIntPipe) id: number, @Param('downloadId', ParseIntPipe) downloadId: number, @Body() dto: SelectReleaseUnitDto) {
     return this.imports.importChosenUnit(id, downloadId, dto.unitIndex);
+  }
+
+  @Post(':id/downloads/:downloadId/combine-units')
+  @HttpCode(HttpStatus.OK)
+  @Auditable({
+    action: AuditAction.BookRequestImport,
+    resource: AuditResource.BookRequest,
+    getResourceId: (req) => Number(req.params.id),
+    description: 'Combined audiobook parts from a downloaded release',
+  })
+  async combineReleaseUnits(
+    @Param('id', ParseIntPipe) id: number,
+    @Param('downloadId', ParseIntPipe) downloadId: number,
+    @Body() dto: CombineReleaseUnitsDto,
+    @CurrentUser() user: RequestUser,
+  ) {
+    await this.service.assertCanFulfil(id, user);
+    await this.imports.importCombinedUnits(id, downloadId, dto.unitIndices);
+    return this.service.getOne(id, user);
   }
 
   /**

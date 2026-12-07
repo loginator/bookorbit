@@ -24,6 +24,7 @@ import type {
   GrabFailureCode,
   RemoveBookRequestDownloadPayload,
   SelectReleaseUnitPayload,
+  CombineReleaseUnitsPayload,
 } from '@bookorbit/types'
 
 export type RequestScope = 'mine' | 'all'
@@ -466,6 +467,8 @@ export function useBookRequestActions(canManage: () => boolean) {
       run(id, `/api/v1/admin/book-requests/${id}/downloads/${downloadId}/remove`, body),
     selectReleaseUnit: (id: number, downloadId: number, body: SelectReleaseUnitPayload) =>
       run(id, `${basePath()}/${id}/downloads/${downloadId}/select-unit`, body),
+    combineReleaseUnits: (id: number, downloadId: number, body: CombineReleaseUnitsPayload) =>
+      run(id, `${basePath()}/${id}/downloads/${downloadId}/combine-units`, body),
     approveMany,
     rejectMany,
     dismissMany,

@@ -46,6 +46,7 @@ import { requestUploadRoot } from './request-upload-storage.service';
 import { BookRequestDownloadRepository } from './book-request-download.repository';
 import { DownloadRemovalService } from './download-removal.service';
 import { RequestFulfillmentService, type ClassifiedRequestFailure } from './request-fulfillment.service';
+import { combineReleaseUnits, type CombinedReleaseUnit } from './combine-release-units';
 
 /** A release folder is books plus artwork, not a filesystem. Depth and count stay bounded. */
 const MAX_SCAN_DEPTH = 4;
@@ -162,6 +163,14 @@ export class RequestImportService implements OnApplicationBootstrap {
    * resolved rather than a fresh attempt.
    */
   async importChosenUnit(requestId: number, downloadId: number, unitIndex: number): Promise<void> {
+    return this.importChosenUnits(requestId, downloadId, [unitIndex], false);
+  }
+
+  async importCombinedUnits(requestId: number, downloadId: number, unitIndices: number[]): Promise<void> {
+    return this.importChosenUnits(requestId, downloadId, unitIndices, true);
+  }
+
+  private async importChosenUnits(requestId: number, downloadId: number, unitIndices: number[], combine: boolean): Promise<void> {
     const joined = await this.requests.findById(requestId);
     if (!joined) throw new NotFoundException('Book request not found');
 
@@ -171,8 +180,16 @@ export class RequestImportService implements OnApplicationBootstrap {
       throw new BadRequestException('This download is not waiting for a book to be chosen');
     }
 
-    const choice = found.releaseUnits[unitIndex];
-    if (!choice) throw new BadRequestException('That is not one of the books this release contains');
+    if (unitIndices.length < (combine ? 2 : 1) || unitIndices.length > MAX_SCAN_ENTRIES || new Set(unitIndices).size !== unitIndices.length) {
+      throw new BadRequestException('Choose distinct audiobook parts to combine');
+    }
+    const choicesByIndex = new Map(found.releaseUnits.map((choice) => [choice.index, choice]));
+    const choices = unitIndices.map((index) => choicesByIndex.get(index));
+    if (choices.some((choice) => !choice)) throw new BadRequestException('That is not one of the books this release contains');
+    const selected = choices as ReleaseUnitChoice[];
+    if (combine && (joined.request.mediaKind !== 'audiobook' || selected.some((choice) => choice.mediaKind !== 'audiobook'))) {
+      throw new BadRequestException('Only audiobook parts can be combined for an audiobook request');
+    }
 
     // Claimed rather than merely checked. Extracting a release takes long enough for a second
     // click to arrive inside it, and two passes over one attempt place the book twice under two
@@ -180,10 +197,21 @@ export class RequestImportService implements OnApplicationBootstrap {
     const download = await this.downloads.updateIf(downloadId, ['needs_review'], { status: 'importing' });
     if (!download) throw new BadRequestException('This download is not waiting for a book to be chosen');
 
+    const started = Date.now();
+    this.logger.log(
+      `[book_request.select_unit] [start] requestId=${requestId} downloadId=${downloadId} combine=${combine} units=${selected.length} - importing the selected release units`,
+    );
     try {
-      await this.runImport(download, joined, choice.primaryPath);
+      await this.runImport(download, joined, combine ? selected : selected[0]!.primaryPath);
+      this.logger.log(
+        `[book_request.select_unit] [end] requestId=${requestId} downloadId=${downloadId} combine=${combine} units=${selected.length} durationMs=${Date.now() - started} - selected release units processed`,
+      );
     } catch (error) {
-      throw new BadRequestException(await this.failImport(download, error));
+      const message = await this.failImport(download, error);
+      this.logger.warn(
+        `[book_request.select_unit] [fail] requestId=${requestId} downloadId=${downloadId} durationMs=${Date.now() - started} errorClass=${error instanceof Error ? error.name : 'Unknown'} error="${sanitizeLogValue(message)}" - selected release import failed`,
+      );
+      throw new BadRequestException(message);
     }
   }
 
@@ -195,7 +223,11 @@ export class RequestImportService implements OnApplicationBootstrap {
     return message;
   }
 
-  private async runImport(download: BookRequestDownloadRow, joined: BookRequestJoinedRow, chosenPrimaryPath?: string): Promise<void> {
+  private async runImport(
+    download: BookRequestDownloadRow,
+    joined: BookRequestJoinedRow,
+    chosenPrimaryPath?: string | ReleaseUnitChoice[],
+  ): Promise<void> {
     const request = joined.request;
     if (request.targetLibraryId != null) libraryFilePolicy.assertWritable(request.targetLibraryId, joined.targetLibraryReadOnly ?? false);
     const extractionDirectory = extractionDirectoryFor(this.stagingPath, download.id, randomUUID().slice(0, 8));
@@ -240,7 +272,7 @@ export class RequestImportService implements OnApplicationBootstrap {
     download: BookRequestDownloadRow,
     request: BookRequestRow,
     extractionDirectory: string,
-    chosenPrimaryPath?: string,
+    chosenPrimaryPath?: string | ReleaseUnitChoice[],
   ): Promise<void> {
     const started = Date.now();
     if (!download.contentPath) throw new Error('The download did not report where the finished files are');
@@ -256,7 +288,9 @@ export class RequestImportService implements OnApplicationBootstrap {
       return;
     }
 
-    const selection = selectReleaseUnit(plan, { mediaKind: request.mediaKind, primaryPath: chosenPrimaryPath ?? null });
+    const selection = Array.isArray(chosenPrimaryPath)
+      ? { kind: 'unit' as const, unit: combineReleaseUnits(plan, chosenPrimaryPath, request.title), ignored: [] }
+      : selectReleaseUnit(plan, { mediaKind: request.mediaKind, primaryPath: chosenPrimaryPath ?? null });
 
     if (selection.kind === 'none') {
       throw new Error(chosenPrimaryPath ? 'The chosen book is no longer in this download' : 'The download contains no supported book file');
@@ -452,6 +486,7 @@ export class RequestImportService implements OnApplicationBootstrap {
       totalFileCount: unit.files.length,
       sizeBytes: unit.sizeBytes,
       primaryPath: unit.primaryPath,
+      contentPaths: unit.files.filter((file) => file.role === 'content').map((file) => file.path),
     }));
 
     this.logger.log(
@@ -628,8 +663,9 @@ export class RequestImportService implements OnApplicationBootstrap {
    * folds `CD 1` and `CD 2` into one book: both hold a `track01.mp3`, and the dock's unique
    * `absolute_path` rejects the second before a single file has been placed.
    */
-  private unitDestinationName(unit: ReleaseUnit, path: string, clean: (name: string) => string = (name) => name): string {
-    const segments = unitRelativePath(unit, path)
+  private unitDestinationName(unit: ReleaseUnit | CombinedReleaseUnit, path: string, clean: (name: string) => string = (name) => name): string {
+    const relativePath = 'destinationPaths' in unit ? unit.destinationPaths.get(path)! : unitRelativePath(unit, path);
+    const segments = relativePath
       .split('/')
       .filter((segment) => segment.length > 0 && segment !== '.' && segment !== '..')
       .map((segment) => this.validator.sanitizeFilename(clean(segment)));

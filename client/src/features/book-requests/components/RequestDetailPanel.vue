@@ -950,6 +950,14 @@ async function handleChooseReleaseUnit(unitIndex: number) {
   if (applyUpdate(outcome, 'bookRequests.errors.selectUnitFailed')) toast.success(t('bookRequests.toasts.unitChosen'))
 }
 
+async function handleCombineReleaseUnits(unitIndices: number[]) {
+  const download = request.value?.download
+  if (!request.value || !download) return
+
+  const outcome = await actions.combineReleaseUnits(request.value.id, download.id, { unitIndices })
+  if (applyUpdate(outcome, 'bookRequests.errors.selectUnitFailed')) toast.success(t('bookRequests.toasts.unitChosen'))
+}
+
 /** The score was right about what it measured; the approver is overruling it, not correcting it. */
 async function handleFileAnyway() {
   if (!request.value) return
@@ -1094,7 +1102,14 @@ async function handleFileAnyway() {
           />
 
           <!-- First, because it is the decision the hold is waiting on. -->
-          <ReleaseUnitChooser v-if="canFulfilThis && releaseUnits.length" :units="releaseUnits" :busy="busy" @choose="handleChooseReleaseUnit" />
+          <ReleaseUnitChooser
+            v-if="canFulfilThis && releaseUnits.length"
+            :units="releaseUnits"
+            :busy="busy"
+            :allow-combine="request?.mediaKind === 'audiobook'"
+            @choose="handleChooseReleaseUnit"
+            @combine="handleCombineReleaseUnits"
+          />
 
           <!-- The decision inputs live here; the buttons that consume them sit in the footer. -->
           <RequestDrawerSection v-if="canDecide" :title="t('bookRequests.detail.decideTitle')">

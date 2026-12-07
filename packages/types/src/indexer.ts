@@ -696,6 +696,8 @@ export interface ReleaseUnitChoice extends ReleaseUnitSummary {
    * a path on the server.
    */
   primaryPath: string;
+  /** Content paths in playback order. Optional for attempts held before this field existed. */
+  contentPaths?: string[];
 }
 
 /** The safe, credential-free result of inspecting one selected release server-side. */

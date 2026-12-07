@@ -6,6 +6,7 @@ import type { BookRequestDownloadRow, BookRequestRow } from '../../../db/schema'
 import { PathService } from '../../path/path.service';
 import { PathMappingService } from '../download-clients/path-mapping.service';
 import { RequestImportService } from './request-import.service';
+import { findBookCandidates } from '../../scanner/lib/walk';
 
 function request(overrides: Partial<BookRequestRow> = {}): BookRequestRow {
   return {
@@ -742,6 +743,151 @@ describe('RequestImportService.importDownload', () => {
       expect(harness.downloads.updateIf).toHaveBeenCalledWith(11, ['needs_review'], { status: 'importing' });
       expect([first.status, second.status].sort()).toEqual(['fulfilled', 'rejected']);
       expect(harness.dockRepo.createUnit).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('importCombinedUnits', () => {
+    async function heldAudioHarness(options: { useHardlinks?: boolean } = {}) {
+      const harness = await makeHarness(options);
+      harness.requests.findById.mockResolvedValue({ request: request({ title: 'Metro 2033', mediaKind: 'audiobook' }) });
+      const folder = join(harness.downloadsPath, 'metro');
+      for (let part = 1; part <= 6; part++) {
+        const directory = join(folder, `(0${part})_METRO_2033`);
+        await makeFile(directory, '01.mp3', `part ${part} track 1`);
+        await makeFile(directory, '10.mp3', `part ${part} track 10`);
+        await makeFile(directory, '02.mp3', `part ${part} track 2`);
+      }
+      await harness.service.importDownload(download(folder));
+      const held = download(folder, {
+        status: 'needs_review',
+        releaseUnits: harness.fulfillment.holdForReview.mock.calls[0][3].releaseUnits,
+      });
+      harness.downloads.findById.mockResolvedValue(held);
+      return { harness, folder, held };
+    }
+
+    it.each([true, false])(
+      'stages all six parts once, preserving repeated names, source bytes and track order (hardlink=%s)',
+      async (useHardlinks) => {
+        const { harness, folder, held } = await heldAudioHarness({ useHardlinks });
+        expect(held.releaseUnits).toHaveLength(6);
+        expect(held.releaseUnits![0]!.contentPaths).toEqual(['(01)_METRO_2033/01.mp3', '(01)_METRO_2033/02.mp3', '(01)_METRO_2033/10.mp3']);
+        await harness.service.importCombinedUnits(7, 11, [0, 1, 2, 3, 4, 5]);
+        expect(harness.dockRepo.createUnit).toHaveBeenCalledTimes(1);
+        const [row, files] = harness.dockRepo.createUnit.mock.calls[0]!;
+        expect(row).toMatchObject({ uploadedBy: 3, targetLibraryId: 2, targetFolderId: 5, autoFinalizeSuppressed: true });
+        expect(files).toHaveLength(18);
+        expect(files.map((file: { sortOrder: number }) => file.sortOrder)).toEqual(Array.from({ length: 18 }, (_, index) => index));
+        for (let part = 1; part <= 6; part++) {
+          for (const [index, track] of ['01', '02', '10'].entries()) {
+            const source = join(folder, `(0${part})_METRO_2033`, `${track}.mp3`);
+            const dest = join(harness.bookDockPath, 'request-7-Metro 2033', `Disc ${part}`, `000${index + 1}-${track}.mp3`);
+            expect(await readFile(dest, 'utf8')).toBe(await readFile(source, 'utf8'));
+            expect((await stat(source)).nlink).toBe(useHardlinks ? 2 : 1);
+          }
+        }
+        expect(harness.dockIngest.queuePlacedFile).toHaveBeenCalledTimes(1);
+        expect(harness.requests.updateIf).toHaveBeenCalledWith(7, expect.anything(), { status: 'importing', bookDockFileId: 100 });
+        expect(harness.fulfillment.failDownload).not.toHaveBeenCalled();
+      },
+    );
+
+    it('uses the corrected part order and leaves unselected parts behind', async () => {
+      const { harness } = await heldAudioHarness();
+      await harness.service.importCombinedUnits(7, 11, [5, 0]);
+      const [, files] = harness.dockRepo.createUnit.mock.calls[0]!;
+      expect(files.map((file: { absolutePath: string }) => file.absolutePath)).toEqual([
+        ...['01', '02', '10'].map((track, index) => join(harness.bookDockPath, 'request-7-Metro 2033', 'Disc 1', `000${index + 1}-${track}.mp3`)),
+        ...['01', '02', '10'].map((track, index) => join(harness.bookDockPath, 'request-7-Metro 2033', 'Disc 2', `000${index + 1}-${track}.mp3`)),
+      ]);
+      const { candidates } = await findBookCandidates(harness.bookDockPath);
+      expect(candidates).toHaveLength(1);
+      expect(candidates[0]!.files.filter((file) => file.role === 'content').map((file) => file.absolutePath)).toEqual(
+        files.map((file: { absolutePath: string }) => file.absolutePath),
+      );
+    });
+
+    it.each([[], [0], [0, 0], [0, 99], [-1, 0], [0, 1.5], Array.from({ length: 2_001 }, (_, index) => index)].map((indices) => ({ indices })))(
+      'refuses invalid selections before claiming or placing files: $indices.length entries',
+      async ({ indices }) => {
+        const { harness } = await heldAudioHarness();
+        await expect(harness.service.importCombinedUnits(7, 11, indices)).rejects.toMatchObject({ status: 400 });
+        expect(harness.downloads.updateIf).not.toHaveBeenCalled();
+        expect(harness.dockRepo.createUnit).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each(['request', 'unit'])('refuses incompatible media: %s', async (kind) => {
+      const { harness, held } = await heldAudioHarness();
+      if (kind === 'request') harness.requests.findById.mockResolvedValue({ request: request({ mediaKind: 'ebook' }) });
+      else held.releaseUnits![0]!.mediaKind = 'ebook';
+      await expect(harness.service.importCombinedUnits(7, 11, [0, 1])).rejects.toMatchObject({ status: 400 });
+      expect(harness.downloads.updateIf).not.toHaveBeenCalled();
+    });
+
+    it('refuses missing requests and attempts belonging to another request', async () => {
+      const { harness, held } = await heldAudioHarness();
+      harness.requests.findById.mockResolvedValueOnce(undefined);
+      await expect(harness.service.importCombinedUnits(7, 11, [0, 1])).rejects.toMatchObject({ status: 404 });
+      harness.downloads.findById.mockResolvedValueOnce(undefined).mockResolvedValueOnce({ ...held, requestId: 99 });
+      await expect(harness.service.importCombinedUnits(7, 11, [0, 1])).rejects.toMatchObject({ status: 404 });
+      await expect(harness.service.importCombinedUnits(7, 11, [0, 1])).rejects.toMatchObject({ status: 404 });
+      expect(harness.dockRepo.createUnit).not.toHaveBeenCalled();
+    });
+
+    it('refuses a replay after the attempt was claimed', async () => {
+      const { harness, held } = await heldAudioHarness();
+      harness.downloads.updateIf.mockImplementationOnce(() => {
+        held.status = 'importing';
+        return Promise.resolve(held);
+      });
+      await harness.service.importCombinedUnits(7, 11, [0, 1]);
+      await expect(harness.service.importCombinedUnits(7, 11, [0, 1])).rejects.toMatchObject({ status: 400 });
+      expect(harness.dockRepo.createUnit).toHaveBeenCalledTimes(1);
+    });
+
+    it('rejects concurrent submissions with one successful claim', async () => {
+      const { harness, held } = await heldAudioHarness();
+      harness.downloads.updateIf.mockResolvedValueOnce({ ...held, status: 'importing' }).mockResolvedValueOnce(undefined);
+      const results = await Promise.allSettled([
+        harness.service.importCombinedUnits(7, 11, [0, 1]),
+        harness.service.importCombinedUnits(7, 11, [0, 1]),
+      ]);
+      expect(results.map((result) => result.status).sort()).toEqual(['fulfilled', 'rejected']);
+      expect(harness.dockRepo.createUnit).toHaveBeenCalledTimes(1);
+    });
+
+    it('rejects a changed release before creating a partial audiobook', async () => {
+      const { harness, folder } = await heldAudioHarness();
+      await unlink(join(folder, '(02)_METRO_2033', '02.mp3'));
+      await expect(harness.service.importCombinedUnits(7, 11, [0, 1])).rejects.toMatchObject({ status: 400 });
+      expect(harness.fulfillment.failDownload).toHaveBeenCalledWith(expect.anything(), expect.stringContaining('tracks'));
+      expect(harness.dockRepo.createUnit).not.toHaveBeenCalled();
+    });
+
+    it('records non-Error failures without losing the source download', async () => {
+      const { harness } = await heldAudioHarness();
+      harness.dockRepo.createUnit.mockRejectedValue('storage unavailable');
+      await expect(harness.service.importCombinedUnits(7, 11, [0, 1])).rejects.toMatchObject({ status: 400 });
+      expect(harness.fulfillment.failDownload).toHaveBeenCalledWith(expect.anything(), 'storage unavailable');
+      expect(harness.removal.removeCompletedDownload).not.toHaveBeenCalled();
+    });
+
+    it('rolls back a failed placement and permits a retry without retaining duplicate files', async () => {
+      const { harness, folder, held } = await heldAudioHarness();
+      const source = join(folder, '(02)_METRO_2033', '01.mp3');
+      harness.pathMappings.assertWithinRoot
+        .mockImplementationOnce(async () => {})
+        .mockImplementation((_root, path) => (path === source ? Promise.reject(new Error('source unavailable')) : Promise.resolve()));
+      await expect(harness.service.importCombinedUnits(7, 11, [0, 1])).rejects.toMatchObject({ status: 400 });
+      expect(await readdir(harness.bookDockPath)).toEqual([]);
+      expect(harness.dockRepo.deleteById).toHaveBeenCalledWith(100);
+      expect(harness.removal.removeCompletedDownload).not.toHaveBeenCalled();
+      harness.pathMappings.assertWithinRoot.mockRestore();
+      harness.downloads.findById.mockResolvedValue({ ...held, status: 'needs_review' });
+      await harness.service.importCombinedUnits(7, 11, [0, 1]);
+      expect(await readdir(harness.bookDockPath)).toEqual(['request-7-Metro 2033']);
+      expect(harness.dockIngest.queuePlacedFile).toHaveBeenCalledTimes(1);
     });
   });
 
